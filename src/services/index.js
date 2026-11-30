@@ -1,6 +1,7 @@
 export { storageAdapter, webApiAdapter, STORAGE_KEYS, DEMO_USER_KEY } from './storageAdapter';
 export { devControls } from './devControls';
 export { authApi, accountKeyFor } from './authApi';
+export { profileApi } from './profileApi';
 export { onboardingApi } from './onboardingApi';
 export { pickupApi } from './pickupApi';
 export { reportApi } from './reportApi';

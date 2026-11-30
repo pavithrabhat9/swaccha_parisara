@@ -50,8 +50,14 @@ function RouteFallback() {
 
 function AppRoutes() {
   const navigate = useNavigate();
-  const { isLoggedIn, authLoading } = useAuth();
+  const { isLoggedIn, authLoading, sessionExpired } = useAuth();
   const { seen, loading: onboardingLoading, complete } = useOnboarding();
+
+  React.useEffect(() => {
+    if (sessionExpired) {
+      navigate(ROUTES.AUTH, { replace: true });
+    }
+  }, [sessionExpired, navigate]);
 
   if (authLoading || onboardingLoading) {
     return <BootSplash />;

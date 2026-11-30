@@ -1,8 +1,12 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { authApi } from '../services/authApi';
-import { validateIdentifier, validatePassword } from '../utils/authUtils';
+import {
+  validateIdentifier,
+  validatePassword,
+  isDevEmailLoginAllowed,
+} from '../utils/authUtils';
 
-// STUB: simulated Google account. No real Google sign-in or token exchange happens anywhere.
+// STUB: simulated Google account (used ONLY in mock mode).
 const GOOGLE_STUB_USER = {
   name: 'Google User (sample)',
   email: 'citizen.sample@example.com',
@@ -10,14 +14,23 @@ const GOOGLE_STUB_USER = {
 };
 const GOOGLE_STUB_KEY = 'google:mock';
 
+const readEnv = () => {
+  try {
+    return import.meta.env || {};
+  } catch {
+    return {};
+  }
+};
+
 /**
  * Shared auth logic (consumed through AuthProvider / useAuth so every screen sees one session).
  *
- * Mock behaviour, all marked as stubs:
- *  - OTP: any 4 digits are accepted (the screen shows a hint). No SMS is sent.
- *  - Google: simulated, creates a sample identity.
- *  - Accounts: remembered locally (see authApi) so "log in" restores a previously created account.
- * Error results carry i18n keys in `error`; UI renders them with t().
+ * Supports two modes (controlled by `VITE_DATA_MODE`, default `mock`):
+ *  - Mock mode: local-only session, 4-digit simulated OTP, simulated Google, local accounts.
+ *  - Real mode: Supabase Auth (Phone OTP with 6-digit code & resend rate limit, Google OAuth,
+ *    identity linking to a single `public.profiles` row, session persistence & expiry handling,
+ *    plus a clearly marked dev-only email login blocked in production builds).
+ *  - Guests & Skip remain local-only in both modes.
  */
 export function useAuthState() {
   const [user, setUser] = useState(null);
@@ -25,6 +38,12 @@ export function useAuthState() {
   const [isGuest, setIsGuest] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [authStep, setAuthStep] = useState('phone'); // 'phone' | 'otp' | 'setup' | 'done'
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const manualLogoutRef = useRef(false);
+  const hadActiveSessionRef = useRef(false);
+
+  const realMode = authApi.isRealMode();
+  const devEmailAllowed = isDevEmailLoginAllowed(readEnv());
 
   // Restore the persisted session or guest-mode choice on first load
   useEffect(() => {
@@ -35,48 +54,124 @@ export function useAuthState() {
         authApi.getGuestMode(),
       ]);
       if (!mounted) return;
-      if (stored && stored.name && stored.locality) {
+      if (stored && (stored.id || (stored.name && stored.locality))) {
         setUser(stored);
-        setIsLoggedIn(true);
-        setIsGuest(false);
-        setAuthStep('done');
+        if (stored.name && stored.locality) {
+          setIsLoggedIn(true);
+          setIsGuest(false);
+          setAuthStep('done');
+          hadActiveSessionRef.current = true;
+        } else {
+          setAuthStep('setup');
+        }
       } else if (guestMode) {
         setIsGuest(true);
       }
       setAuthLoading(false);
     };
     init();
-    return () => { mounted = false; };
+
+    const unsubscribe = authApi.subscribeAuthChanges(async (event, session) => {
+      if (!mounted) return;
+      if (event === 'SIGNED_OUT') {
+        const wasUnexpected = hadActiveSessionRef.current && !manualLogoutRef.current;
+        manualLogoutRef.current = false;
+        hadActiveSessionRef.current = false;
+        setUser(null);
+        setIsLoggedIn(false);
+        setAuthStep('phone');
+        if (wasUnexpected) {
+          setIsGuest(false);
+          setSessionExpired(true);
+        }
+        return;
+      }
+      if (
+        (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') &&
+        session?.user
+      ) {
+        const profile = await authApi.getUser();
+        if (!mounted || !profile) return;
+        setUser(profile);
+        setSessionExpired(false);
+        if (profile.name && profile.locality) {
+          setIsLoggedIn(true);
+          setIsGuest(false);
+          setAuthStep('done');
+          hadActiveSessionRef.current = true;
+        } else {
+          setAuthStep('setup');
+        }
+      }
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  const clearSessionExpired = useCallback(() => {
+    setSessionExpired(false);
   }, []);
 
   const startSession = useCallback(async (account) => {
-    setUser(account);
+    const saved = await authApi.saveUser(account);
+    setUser(saved || account);
     setIsLoggedIn(true);
     setIsGuest(false);
+    setSessionExpired(false);
     setAuthStep('done');
-    await authApi.saveUser(account);
+    hadActiveSessionRef.current = true;
   }, []);
 
   const skipAuth = useCallback(async () => {
     setUser(null);
     setIsLoggedIn(false);
     setIsGuest(true);
+    setSessionExpired(false);
     setAuthStep('phone');
     await authApi.setGuestMode(true);
   }, []);
 
-  // STUB: "sends" an OTP, only validates the number and advances the step
-  const sendOtp = useCallback((phone) => {
-    if (!phone || phone.length < 10) {
+  // Phone OTP send (mock mode synchronous/instant; real mode sends via Supabase with 60s rate limit)
+  const sendOtp = useCallback(async (phone) => {
+    const cleaned = String(phone || '').replace(/\D/g, '').slice(-10);
+    if (!cleaned || cleaned.length < 10) {
       return { success: false, error: 'auth_valid_phone_error' };
     }
-    setUser({ phone });
+    if (realMode) {
+      const res = await authApi.sendPhoneOtp(cleaned);
+      if (!res.success) return res;
+      setUser({ phone: cleaned });
+      setSessionExpired(false);
+      setAuthStep('otp');
+      return res;
+    }
+    setUser({ phone: cleaned });
+    setSessionExpired(false);
     setAuthStep('otp');
     return { success: true };
-  }, []);
+  }, [realMode]);
 
-  // STUB: accepts any 4 digits. Existing phone -> log in, new phone -> sign-up setup step.
+  // Phone OTP verify (6 digits in real mode; 4 digits in mock mode)
   const verifyOtp = useCallback(async (code) => {
+    if (realMode) {
+      const res = await authApi.verifyPhoneOtp(user?.phone, code);
+      if (!res.success) return res;
+      setUser(res.user);
+      setSessionExpired(false);
+      if (res.isReturning) {
+        setIsLoggedIn(true);
+        setIsGuest(false);
+        setAuthStep('done');
+        hadActiveSessionRef.current = true;
+      } else {
+        setAuthStep('setup');
+      }
+      return { success: true, isReturning: res.isReturning };
+    }
+
     if (!code || !/^\d{4}$/.test(code)) {
       return { success: false, error: 'auth_otp_invalid' };
     }
@@ -87,10 +182,14 @@ export function useAuthState() {
     }
     setAuthStep('setup');
     return { success: true, isReturning: false };
-  }, [user?.phone, startSession]);
+  }, [realMode, user?.phone, startSession]);
 
-  // STUB: simulated Google sign-in. Existing sample account -> log in, otherwise sign-up setup.
+  // Google Sign-In (real mode OAuth; mock mode sample identity)
   const signInWithGoogle = useCallback(async () => {
+    setSessionExpired(false);
+    if (realMode) {
+      return authApi.signInWithGoogleOAuth();
+    }
     const existing = await authApi.findAccount(GOOGLE_STUB_KEY);
     if (existing) {
       await startSession(existing);
@@ -99,10 +198,48 @@ export function useAuthState() {
     setUser({ ...GOOGLE_STUB_USER });
     setAuthStep('setup');
     return { success: true, isReturning: false };
-  }, [startSession]);
+  }, [realMode, startSession]);
 
-  // Credential login (phone or email + password)
+  // Development-only Email Login/Signup (real mode + import.meta.env.DEV only)
+  const devEmailLogin = useCallback(async (params) => {
+    setSessionExpired(false);
+    const res = await authApi.devEmailAuth(params);
+    if (!res.success) return res;
+    setUser(res.user);
+    if (res.user?.name && res.user?.locality) {
+      setIsLoggedIn(true);
+      setIsGuest(false);
+      setAuthStep('done');
+      hadActiveSessionRef.current = true;
+    } else {
+      setAuthStep('setup');
+    }
+    return res;
+  }, []);
+
+  // Identity linking: add & verify a phone on the current logged-in account (keeps ONE profile)
+  const startLinkPhone = useCallback(async (phone) => {
+    return authApi.startLinkPhoneWithOtp(phone);
+  }, []);
+
+  const verifyLinkPhone = useCallback(async (phone, code) => {
+    const res = await authApi.verifyLinkPhoneOtp(phone, code);
+    if (res.success && res.user) {
+      setUser(res.user);
+    }
+    return res;
+  }, []);
+
+  // Identity linking: link Google to the current logged-in phone account (keeps ONE profile)
+  const linkGoogle = useCallback(async () => {
+    return authApi.linkGoogleIdentity();
+  }, []);
+
+  // Mock-only credential login (unreachable in real mode)
   const loginWithCredentials = useCallback(async (identifier, password) => {
+    if (realMode) {
+      return { success: false, error: 'auth_mock_unreachable_in_real_mode' };
+    }
     const idCheck = validateIdentifier(identifier);
     if (!idCheck.valid) {
       return { success: false, error: idCheck.error };
@@ -118,12 +255,16 @@ export function useAuthState() {
     setUser(result.user);
     setIsLoggedIn(true);
     setIsGuest(false);
+    setSessionExpired(false);
     setAuthStep('done');
     return { success: true, user: result.user };
-  }, []);
+  }, [realMode]);
 
-  // Credential sign-up (name, phone, optional email, locality, password)
+  // Mock-only credential sign-up (unreachable in real mode)
   const signUpWithCredentials = useCallback(async ({ name, phone, email, locality, password }) => {
+    if (realMode) {
+      return { success: false, error: 'auth_mock_unreachable_in_real_mode' };
+    }
     if (!name?.trim()) {
       return { success: false, error: 'auth_name_required' };
     }
@@ -157,12 +298,16 @@ export function useAuthState() {
     setUser(result.user);
     setIsLoggedIn(true);
     setIsGuest(false);
+    setSessionExpired(false);
     setAuthStep('done');
     return { success: true, user: result.user };
-  }, []);
+  }, [realMode]);
 
-  // Forgot password step 1: verify account exists
+  // Mock-only forgot password step 1 (unreachable in real mode)
   const checkAccountExists = useCallback(async (identifier) => {
+    if (realMode) {
+      return { success: false, error: 'auth_mock_unreachable_in_real_mode' };
+    }
     const idCheck = validateIdentifier(identifier);
     if (!idCheck.valid) {
       return { success: false, error: idCheck.error };
@@ -172,19 +317,22 @@ export function useAuthState() {
       return { success: false, error: 'auth_account_not_found' };
     }
     return { success: true, identifier: idCheck.normalized };
-  }, []);
+  }, [realMode]);
 
-  // Forgot password step 2: set new password
+  // Mock-only forgot password step 2 (unreachable in real mode)
   const resetPassword = useCallback(async (identifier, newPassword) => {
+    if (realMode) {
+      return { success: false, error: 'auth_mock_unreachable_in_real_mode' };
+    }
     const pwCheck = validatePassword(newPassword);
     if (!pwCheck.valid) {
       return { success: false, error: pwCheck.error };
     }
     return authApi.resetPassword(identifier, newPassword);
-  }, []);
+  }, [realMode]);
 
-  // Complete first-time sign-up (Google setup step)
-  const completeSetup = useCallback((name, locality, accountType = 'individual') => {
+  // Complete first-time sign-up (Google / OTP setup step)
+  const completeSetup = useCallback(async (name, locality, accountType = 'individual') => {
     if (!name?.trim()) {
       return { success: false, error: 'auth_name_required' };
     }
@@ -192,7 +340,7 @@ export function useAuthState() {
       return { success: false, error: 'auth_locality_required' };
     }
     const fullUser = { ...user, name: name.trim(), locality, accountType };
-    startSession(fullUser);
+    await startSession(fullUser);
     return { success: true };
   }, [user, startSession]);
 
@@ -205,8 +353,7 @@ export function useAuthState() {
     if (!trimmedName) {
       return { success: false, error: 'auth_name_required' };
     }
-    // Phone is required, except for the simulated Google identity which has none
-    if ((cleanedPhone && cleanedPhone.length < 10) || (!cleanedPhone && user?.provider !== 'google')) {
+    if (!realMode && ((cleanedPhone && cleanedPhone.length < 10) || (!cleanedPhone && user?.provider !== 'google'))) {
       return { success: false, error: 'auth_valid_phone_error' };
     }
     if (!nextLocality) {
@@ -216,19 +363,22 @@ export function useAuthState() {
     const updatedUser = {
       ...user,
       name: trimmedName,
-      phone: cleanedPhone,
+      ...(!realMode ? { phone: cleanedPhone } : {}),
       locality: nextLocality,
       ...(updates?.avatarUrl !== undefined ? { avatarUrl: updates.avatarUrl } : {}),
     };
-    setUser(updatedUser);
-    await authApi.saveUser(updatedUser);
-    return { success: true, user: updatedUser };
-  }, [user]);
+    const saved = await authApi.saveUser(updatedUser);
+    setUser(saved || updatedUser);
+    return { success: true, user: saved || updatedUser };
+  }, [user, realMode]);
 
   const logout = useCallback(() => {
+    manualLogoutRef.current = true;
+    hadActiveSessionRef.current = false;
     setUser(null);
     setIsLoggedIn(false);
     setIsGuest(false);
+    setSessionExpired(false);
     setAuthStep('phone');
     authApi.removeUser();
   }, []);
@@ -242,11 +392,19 @@ export function useAuthState() {
     authLoading,
     authStep,
     setAuthStep,
+    sessionExpired,
+    clearSessionExpired,
+    isRealAuthMode: realMode,
+    isDevEmailAllowed: devEmailAllowed,
     accountType,
     isBusinessAccount: accountType === 'business',
     sendOtp,
     verifyOtp,
     signInWithGoogle,
+    devEmailLogin,
+    startLinkPhone,
+    verifyLinkPhone,
+    linkGoogle,
     loginWithCredentials,
     signUpWithCredentials,
     checkAccountExists,
@@ -257,4 +415,3 @@ export function useAuthState() {
     logout,
   };
 }
-

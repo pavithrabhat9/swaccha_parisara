@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { storageAdapter } from '../src/services/storageAdapter.js';
 import { authApi } from '../src/services/authApi.js';
 import { resolvePickupTab } from '../src/utils/pickupStatusUtils.js';
-import { normalizeIdentifier, validateIdentifier, validatePassword } from '../src/utils/authUtils.js';
+import {
+  normalizeIdentifier,
+  validateIdentifier,
+  validatePassword,
+  createOtpRateLimiter,
+  isDevEmailLoginAllowed,
+  mapDbProfileToUser,
+} from '../src/utils/authUtils.js';
 
 test.beforeEach(() => {
   storageAdapter.clear();
@@ -98,5 +105,63 @@ test('authApi supports sign up, credential login, duplicate check, and password 
 
   const newPw = await authApi.authenticateAccount('9845112233', 'newpass456');
   assert.equal(newPw.success, true);
+});
+
+test('createOtpRateLimiter enforces 60s cooldown and max 5 sends per 15m window', () => {
+  let now = 1_000_000;
+  const limiter = createOtpRateLimiter({ nowFn: () => now, cooldownMs: 60_000, windowMs: 15 * 60_000, maxAttempts: 5 });
+
+  // First send allowed
+  const first = limiter.checkAndRecord('9845112233');
+  assert.equal(first.allowed, true);
+
+  // Immediate resend within 60s blocked
+  now += 15_000;
+  const tooSoon = limiter.checkAndRecord('9845112233');
+  assert.equal(tooSoon.allowed, false);
+  assert.equal(tooSoon.waitSeconds, 45);
+  assert.equal(tooSoon.error, 'auth_otp_rate_limited');
+
+  // After 60s allowed again (sends 2..5)
+  for (let i = 2; i <= 5; i++) {
+    now += 61_000;
+    assert.equal(limiter.checkAndRecord('9845112233').allowed, true);
+  }
+
+  // 6th send within 15m window blocked even after 60s
+  now += 61_000;
+  const capped = limiter.checkAndRecord('9845112233');
+  assert.equal(capped.allowed, false);
+  assert.equal(capped.error, 'auth_otp_rate_limited');
+});
+
+test('isDevEmailLoginAllowed is true only in dev real mode and never in production builds', () => {
+  assert.equal(isDevEmailLoginAllowed({ DEV: true, PROD: false, VITE_DATA_MODE: 'real' }), true);
+  assert.equal(isDevEmailLoginAllowed({ DEV: false, PROD: true, VITE_DATA_MODE: 'real' }), false);
+  assert.equal(isDevEmailLoginAllowed({ DEV: true, PROD: true, VITE_DATA_MODE: 'real' }), false);
+  assert.equal(isDevEmailLoginAllowed({ DEV: true, PROD: false, VITE_DATA_MODE: 'mock' }), false);
+  assert.equal(isDevEmailLoginAllowed({}), false);
+});
+
+test('mapDbProfileToUser maps public.profiles row cleanly and preserves citizen role defaults', () => {
+  const mapped = mapDbProfileToUser({
+    id: 'uuid-123',
+    full_name: 'Meera Rao',
+    phone: '9845112233',
+    email: 'meera@example.com',
+    locality: 'Kadri',
+    avatar_url: null,
+    language: 'kn',
+    notification_prefs: { pickup_updates: true, report_status: false, ngo_news: true },
+    role: 'citizen',
+    business_profile_id: null,
+  });
+  assert.equal(mapped.id, 'uuid-123');
+  assert.equal(mapped.name, 'Meera Rao');
+  assert.equal(mapped.phone, '9845112233');
+  assert.equal(mapped.email, 'meera@example.com');
+  assert.equal(mapped.locality, 'Kadri');
+  assert.equal(mapped.role, 'citizen');
+  assert.equal(mapped.accountType, 'individual');
 });
 

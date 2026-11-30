@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DK_LOCALITIES } from '../../data/mockPickups';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
@@ -112,7 +112,7 @@ function OrDivider() {
 function GoogleSetupStep({ user, onSubmit, error }) {
   const { t } = useTranslation();
   const [name, setName] = useState(user?.name || '');
-  const [locality, setLocality] = useState('');
+  const [locality, setLocality] = useState(user?.locality || '');
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -167,8 +167,304 @@ function GoogleSetupStep({ user, onSubmit, error }) {
 }
 
 /**
- * LoginFlow — Clean, professional authentication card with separate Login, Sign up,
- * Forgot password, and official Google sign-in flows.
+ * Real-mode Auth View:
+ *  - Google OAuth
+ *  - 6-digit Phone OTP with 60s resend cooldown
+ *  - Optional DEV-ONLY email login (strictly excluded in production builds)
+ */
+function RealAuthView({ authHook, isOnline }) {
+  const { t } = useTranslation();
+  const {
+    authStep,
+    setAuthStep,
+    user,
+    isDevEmailAllowed,
+    sendOtp,
+    verifyOtp,
+    signInWithGoogle,
+    devEmailLogin,
+  } = authHook;
+
+  const [phone, setPhone] = useState(user?.phone || '');
+  const [otp, setOtp] = useState('');
+  const [cooldownSec, setCooldownSec] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  // Dev-only email login state (only reachable when isDevEmailAllowed === true)
+  const [showDevEmail, setShowDevEmail] = useState(false);
+  const [devIsSignUp, setDevIsSignUp] = useState(false);
+  const [devEmail, setDevEmail] = useState('');
+  const [devPassword, setDevPassword] = useState('');
+  const [devName, setDevName] = useState('');
+  const [devLocality, setDevLocality] = useState('');
+
+  useEffect(() => {
+    if (cooldownSec <= 0) return undefined;
+    const timer = setInterval(() => {
+      setCooldownSec(s => Math.max(0, s - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldownSec]);
+
+  const handleGoogle = async () => {
+    setError('');
+    setBusy(true);
+    const res = await signInWithGoogle();
+    setBusy(false);
+    if (!res.success) setError(res.error);
+  };
+
+  const handleSendOtp = async (e) => {
+    e?.preventDefault?.();
+    setError('');
+    setBusy(true);
+    const res = await sendOtp(phone);
+    setBusy(false);
+    if (!res.success) {
+      setError(res.error);
+      if (res.waitSeconds) setCooldownSec(res.waitSeconds);
+      return;
+    }
+    setCooldownSec(res.waitSeconds || 60);
+  };
+
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    const res = await verifyOtp(otp);
+    setBusy(false);
+    if (!res.success) setError(res.error);
+  };
+
+  const handleDevEmailSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    const res = await devEmailLogin({
+      email: devEmail,
+      password: devPassword,
+      isSignUp: devIsSignUp,
+      name: devName,
+      locality: devLocality,
+    });
+    setBusy(false);
+    if (!res.success) setError(res.error);
+  };
+
+  if (authStep === 'otp') {
+    return (
+      <form onSubmit={handleVerifyOtp} className="space-y-4">
+        <div>
+          <label htmlFor="auth-real-otp" className={LABEL_CLASS}>{t('verificationCode')}</label>
+          <input
+            id="auth-real-otp"
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            value={otp}
+            onChange={e => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder={t('auth_otp_6digit_placeholder')}
+            maxLength={6}
+            className={cn(INPUT_CLASS, 'text-center text-xl font-bold tabular-nums placeholder:text-sm')}
+          />
+        </div>
+
+        {error && (
+          <p role="alert" className="text-xs font-semibold text-orange-red-dark bg-orange-red/10 border border-orange-red/20 rounded-xl px-3.5 py-2.5 text-pretty">
+            {t(error)}
+          </p>
+        )}
+
+        <button
+          type="submit"
+          disabled={otp.length < 6 || busy || !isOnline}
+          className={PRIMARY_BUTTON}
+        >
+          {busy ? t('auth_verifying') : t('verify')}
+        </button>
+
+        <div className="flex items-center justify-between pt-1">
+          <button
+            type="button"
+            onClick={() => { setOtp(''); setError(''); setAuthStep('phone'); }}
+            className="text-xs font-semibold text-muted hover:text-ink transition-colors duration-150 cursor-pointer"
+          >
+            {t('auth_change_number')}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSendOtp}
+            disabled={cooldownSec > 0 || busy || !isOnline}
+            className="text-xs font-semibold text-primary hover:text-primary-dark disabled:text-muted-light disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer tabular-nums"
+          >
+            {cooldownSec > 0
+              ? t('auth_otp_resend_in', { seconds: cooldownSec })
+              : t('auth_otp_resend')}
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div>
+      <GoogleButton onClick={handleGoogle} disabled={!isOnline || busy} busy={busy} />
+      <OrDivider />
+
+      {!showDevEmail ? (
+        <form onSubmit={handleSendOtp} className="space-y-4">
+          <div>
+            <label htmlFor="auth-real-phone" className={LABEL_CLASS}>{t('phoneNumber')}</label>
+            <div className="flex">
+              <span className="flex items-center px-3 bg-sunken rounded-l-xl border border-r-0 border-border text-xs font-semibold text-muted tabular-nums">
+                +91
+              </span>
+              <input
+                id="auth-real-phone"
+                type="tel"
+                inputMode="numeric"
+                autoComplete="tel-national"
+                value={phone}
+                onChange={e => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                placeholder={t('auth_phone_placeholder')}
+                maxLength={10}
+                className={cn(INPUT_CLASS, 'rounded-l-none tabular-nums')}
+              />
+            </div>
+          </div>
+
+          {error && (
+            <p role="alert" className="text-xs font-semibold text-orange-red-dark bg-orange-red/10 border border-orange-red/20 rounded-xl px-3.5 py-2.5 text-pretty">
+              {t(error)}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={phone.length < 10 || cooldownSec > 0 || busy || !isOnline}
+            className={PRIMARY_BUTTON}
+          >
+            {cooldownSec > 0
+              ? t('auth_otp_resend_in', { seconds: cooldownSec })
+              : t('sendOtp')}
+          </button>
+        </form>
+      ) : (
+        isDevEmailAllowed && (
+          <form onSubmit={handleDevEmailSubmit} className="space-y-3.5 border border-yellow/50 bg-yellow-light/40 rounded-xl p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-ink">{t('auth_dev_email_heading')}</span>
+              <span className="px-2 py-0.5 rounded-md bg-yellow text-ink text-[10px] font-bold">
+                {t('auth_dev_email_badge')}
+              </span>
+            </div>
+
+            {devIsSignUp && (
+              <>
+                <div>
+                  <label htmlFor="auth-dev-name" className={LABEL_CLASS}>{t('yourName')}</label>
+                  <input
+                    id="auth-dev-name"
+                    type="text"
+                    value={devName}
+                    onChange={e => setDevName(e.target.value)}
+                    placeholder={t('auth_name_placeholder')}
+                    className={INPUT_CLASS}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="auth-dev-locality" className={LABEL_CLASS}>{t('locality')}</label>
+                  <select
+                    id="auth-dev-locality"
+                    value={devLocality}
+                    onChange={e => setDevLocality(e.target.value)}
+                    className={cn(INPUT_CLASS, 'cursor-pointer')}
+                  >
+                    <option value="">{t('auth_select_locality')}</option>
+                    {DK_LOCALITIES.map(loc => (
+                      <option key={loc} value={loc}>{loc}</option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            )}
+
+            <div>
+              <label htmlFor="auth-dev-email" className={LABEL_CLASS}>{t('auth_email_optional')}</label>
+              <input
+                id="auth-dev-email"
+                type="email"
+                autoComplete="email"
+                value={devEmail}
+                onChange={e => setDevEmail(e.target.value)}
+                placeholder={t('auth_email_placeholder')}
+                className={INPUT_CLASS}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="auth-dev-password" className={LABEL_CLASS}>{t('auth_password_label')}</label>
+              <PasswordInput
+                id="auth-dev-password"
+                value={devPassword}
+                onChange={e => setDevPassword(e.target.value)}
+                placeholder={t('auth_password_placeholder')}
+                autoComplete={devIsSignUp ? 'new-password' : 'current-password'}
+              />
+            </div>
+
+            {error && (
+              <p role="alert" className="text-xs font-semibold text-orange-red-dark bg-orange-red/10 border border-orange-red/20 rounded-xl px-3.5 py-2.5 text-pretty">
+                {t(error)}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={!devEmail.trim() || devPassword.length < 6 || busy || !isOnline}
+              className={PRIMARY_BUTTON}
+            >
+              {busy ? t('auth_signing_in') : (devIsSignUp ? t('auth_signup_cta') : t('auth_login_cta'))}
+            </button>
+
+            <div className="flex items-center justify-between text-xs pt-1">
+              <button
+                type="button"
+                onClick={() => { setError(''); setDevIsSignUp(v => !v); }}
+                className="font-semibold text-primary hover:text-primary-dark cursor-pointer"
+              >
+                {devIsSignUp ? t('auth_switch_login') : t('auth_switch_signup')}
+              </button>
+            </div>
+          </form>
+        )
+      )}
+
+      {isDevEmailAllowed && (
+        <div className="mt-5 pt-4 border-t border-border-light flex items-center justify-between">
+          <span className="px-2 py-0.5 rounded-md bg-yellow-light text-yellow-dark text-[10px] font-bold">
+            {t('auth_dev_email_badge')}
+          </span>
+          <button
+            type="button"
+            onClick={() => { setError(''); setShowDevEmail(v => !v); }}
+            className="text-xs font-semibold text-muted hover:text-ink transition-colors duration-150 cursor-pointer"
+          >
+            {showDevEmail ? t('auth_dev_email_hide') : t('auth_dev_email_toggle')}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * LoginFlow — Clean, professional authentication card.
+ * - Real mode (`VITE_DATA_MODE=real`): Google OAuth + 6-digit Phone OTP + dev-only email login.
+ * - Mock mode (default): Login, Sign up, Forgot password, and simulated Google sign-in.
  */
 export default function LoginFlow({ authHook }) {
   const { t } = useTranslation();
@@ -176,6 +472,9 @@ export default function LoginFlow({ authHook }) {
   const {
     authStep,
     user,
+    sessionExpired,
+    clearSessionExpired,
+    isRealAuthMode,
     signInWithGoogle,
     loginWithCredentials,
     signUpWithCredentials,
@@ -184,24 +483,24 @@ export default function LoginFlow({ authHook }) {
     completeSetup,
   } = authHook;
 
-  // 'login' | 'signup' | 'forgot'
+  // 'login' | 'signup' | 'forgot' (mock mode)
   const [mode, setMode] = useState('login');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // Login form state
+  // Login form state (mock mode)
   const [loginId, setLoginId] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
 
-  // Sign up form state
+  // Sign up form state (mock mode)
   const [signupName, setSignupName] = useState('');
   const [signupPhone, setSignupPhone] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
   const [signupLocality, setSignupLocality] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
 
-  // Forgot password state
+  // Forgot password state (mock mode)
   const [forgotStep, setForgotStep] = useState('find'); // 'find' | 'reset'
   const [forgotId, setForgotId] = useState('');
   const [verifiedResetId, setVerifiedResetId] = useState('');
@@ -211,6 +510,7 @@ export default function LoginFlow({ authHook }) {
   const switchMode = (nextMode) => {
     setError('');
     setNotice('');
+    clearSessionExpired?.();
     if (nextMode === 'forgot') {
       setForgotStep('find');
       setForgotId(loginId);
@@ -223,6 +523,7 @@ export default function LoginFlow({ authHook }) {
   const handleGoogle = async () => {
     setError('');
     setNotice('');
+    clearSessionExpired?.();
     setBusy(true);
     const result = await signInWithGoogle();
     setBusy(false);
@@ -233,6 +534,7 @@ export default function LoginFlow({ authHook }) {
     e.preventDefault();
     setError('');
     setNotice('');
+    clearSessionExpired?.();
     setBusy(true);
     const result = await loginWithCredentials(loginId, loginPassword);
     setBusy(false);
@@ -243,6 +545,7 @@ export default function LoginFlow({ authHook }) {
     e.preventDefault();
     setError('');
     setNotice('');
+    clearSessionExpired?.();
     setBusy(true);
     const result = await signUpWithCredentials({
       name: signupName,
@@ -289,35 +592,40 @@ export default function LoginFlow({ authHook }) {
     setNotice('auth_reset_success');
   };
 
-  const handleGoogleSetup = (name, locality) => {
+  const handleGoogleSetup = async (name, locality) => {
     setError('');
-    const result = completeSetup(name, locality);
+    const result = await completeSetup(name, locality);
     if (!result.success) setError(result.error);
   };
 
-  const isGoogleSetup = authStep === 'setup';
+  const isSetupStep = authStep === 'setup';
+  const isRealOtpStep = isRealAuthMode && authStep === 'otp';
 
-  const heading = isGoogleSetup
+  const heading = isSetupStep
     ? t('auth_google_setup_heading')
-    : mode === 'signup'
-      ? t('auth_signup_heading')
-      : mode === 'forgot'
-        ? t('auth_forgot_heading')
-        : t('auth_login_heading');
+    : isRealOtpStep
+      ? t('verifyNumber')
+      : !isRealAuthMode && mode === 'signup'
+        ? t('auth_signup_heading')
+        : !isRealAuthMode && mode === 'forgot'
+          ? t('auth_forgot_heading')
+          : t('auth_login_heading');
 
-  const subheading = isGoogleSetup
+  const subheading = isSetupStep
     ? t('auth_google_setup_subtitle')
-    : mode === 'signup'
-      ? t('auth_signup_subtitle')
-      : mode === 'forgot'
-        ? (forgotStep === 'reset' ? t('auth_forgot_new_subtitle') : t('auth_forgot_subtitle'))
-        : t('auth_login_subtitle');
+    : isRealOtpStep
+      ? t('auth_otp_sent_to', { phone: user?.phone || '' })
+      : !isRealAuthMode && mode === 'signup'
+        ? t('auth_signup_subtitle')
+        : !isRealAuthMode && mode === 'forgot'
+          ? (forgotStep === 'reset' ? t('auth_forgot_new_subtitle') : t('auth_forgot_subtitle'))
+          : t('auth_login_subtitle');
 
   return (
     <div className="w-full max-w-sm mx-auto bg-white rounded-2xl border border-border shadow-sm px-6 py-7">
       {/* Header */}
       <div className="mb-6">
-        {mode === 'forgot' && !isGoogleSetup ? (
+        {!isRealAuthMode && mode === 'forgot' && !isSetupStep ? (
           <button
             type="button"
             onClick={() => switchMode('login')}
@@ -344,6 +652,15 @@ export default function LoginFlow({ authHook }) {
         </div>
       )}
 
+      {sessionExpired && (
+        <div
+          role="status"
+          className="w-full mb-4 border border-yellow/50 bg-yellow-light rounded-xl px-3.5 py-2.5 text-xs font-semibold text-ink text-pretty"
+        >
+          {t('auth_session_expired_notice')}
+        </div>
+      )}
+
       {notice && (
         <div
           role="status"
@@ -353,13 +670,18 @@ export default function LoginFlow({ authHook }) {
         </div>
       )}
 
-      {/* First-time Google setup */}
-      {isGoogleSetup && (
+      {/* First-time Profile Setup */}
+      {isSetupStep && (
         <GoogleSetupStep user={user} onSubmit={handleGoogleSetup} error={error} />
       )}
 
-      {/* Login View */}
-      {!isGoogleSetup && mode === 'login' && (
+      {/* Real Mode Auth Flow (Google OAuth + 6-digit Phone OTP + dev-only email login) */}
+      {!isSetupStep && isRealAuthMode && (
+        <RealAuthView authHook={authHook} isOnline={isOnline} />
+      )}
+
+      {/* Mock Mode Login View */}
+      {!isSetupStep && !isRealAuthMode && mode === 'login' && (
         <div>
           <GoogleButton onClick={handleGoogle} disabled={!isOnline || busy} busy={busy} />
           <OrDivider />
@@ -430,8 +752,8 @@ export default function LoginFlow({ authHook }) {
         </div>
       )}
 
-      {/* Sign Up View */}
-      {!isGoogleSetup && mode === 'signup' && (
+      {/* Mock Mode Sign Up View */}
+      {!isSetupStep && !isRealAuthMode && mode === 'signup' && (
         <div>
           <GoogleButton onClick={handleGoogle} disabled={!isOnline || busy} busy={busy} />
           <OrDivider />
@@ -541,8 +863,8 @@ export default function LoginFlow({ authHook }) {
         </div>
       )}
 
-      {/* Forgot Password View */}
-      {!isGoogleSetup && mode === 'forgot' && forgotStep === 'find' && (
+      {/* Mock Mode Forgot Password View */}
+      {!isSetupStep && !isRealAuthMode && mode === 'forgot' && forgotStep === 'find' && (
         <form onSubmit={handleForgotFind} className="space-y-4">
           <div>
             <label htmlFor="auth-reset-id" className={LABEL_CLASS}>
@@ -575,7 +897,7 @@ export default function LoginFlow({ authHook }) {
         </form>
       )}
 
-      {!isGoogleSetup && mode === 'forgot' && forgotStep === 'reset' && (
+      {!isSetupStep && !isRealAuthMode && mode === 'forgot' && forgotStep === 'reset' && (
         <form onSubmit={handleForgotReset} className="space-y-4">
           <div>
             <label htmlFor="auth-reset-password" className={LABEL_CLASS}>
