@@ -7,7 +7,7 @@
 - Any bug or failure: `systematic-debugging` first. Find the root cause before fixing. No guess patches.
 - Before saying a task is done: `verification-before-completion`. Run lint, build and tests, and show the evidence.
 - After finishing: `requesting-code-review`, then `receiving-code-review` for feedback.
-- Work directly on `main`. Do NOT create a separate branch, do NOT create `.md` files, and do NOT commit unless the user explicitly asks.
+- Always work on a feature branch (for example `feat/<name>`). Never commit directly to `main`; merge to `main` only when the user explicitly asks. Do NOT create `.md` files unless the user asks for one, and do NOT commit unless the user explicitly asks.
 - Use `subagent-driven-development`, `dispatching-parallel-agents` and `using-git-worktrees` only when the tasks are truly independent. Tell the user why.
 - Long sessions, reading many files, or large tool outputs: use `context-optimization`.
 
@@ -28,5 +28,14 @@
 - Do not paste large outputs back into the chat. Summarize them and keep only what is needed (never mask active error outputs while debugging).
 - Before a long task, make a short plan. At natural checkpoints (after each task), write a brief summary of the decisions made and the current state, so the work can continue cleanly if the context is reset.
 - Never let context optimization override the other rules: UI freeze, no new dependencies, and verification before saying done.
+
+## DATABASE RULES
+- For ANY task that touches the database, Supabase, auth, row-level security, storage, migrations, edge functions, or the services that call them, always use the `supabase` and `supabase-postgres-best-practices` skills, even if I do not mention them.
+- Combine them with the existing rules in SKILL RULES: plan first, test-first (especially for the security rules), layered architecture, verification before completion and code review.
+- Before starting database work, read `docs/decisions.md`. If a request conflicts with it, stop and ask me.
+- Never connect to or change production without my explicit confirmation. Use the dev project only.
+- Never print, log or commit keys or passwords.
+- Show me any migration before it is applied.
+
 
 
