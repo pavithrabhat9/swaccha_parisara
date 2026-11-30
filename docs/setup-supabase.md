@@ -56,3 +56,8 @@ Docker is not installed on this machine, so the local stack is not used here: mi
   3. In **Test Phone Numbers and OTPs**, add `<number>=<code>` pairs, number with country code and no `+` or spaces (for example `91XXXXXXXXXX=123456`), and set **Test OTPs Valid Until**.
   4. Real OTP codes are 6 digits by default. The current mock screen accepts 4 digits; this is handled when real login is built.
 - **Real SMS** (for real users) needs a paid SMS provider and, in India, DLT registration. Not needed for development.
+- **Auth rate limits & SMS cost cap:**
+  - Set real auth rate limits in the Supabase dashboard under **Authentication > Rate Limits** (OTP requests, token refreshes, sign-in attempts).
+  - When an SMS provider is added, configure an **SMS spending cap / budget alert** inside the SMS provider account so unexpected traffic can never run up costs.
+- **Vercel deployment mode:**
+  - Do **not** set `VITE_DATA_MODE=real` on Vercel yet. Leave `VITE_DATA_MODE` unset (or `mock`) on Vercel so the public demo continues to run in mock mode until the remaining stages and production setup are complete.
