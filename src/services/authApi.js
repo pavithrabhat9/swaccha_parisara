@@ -17,7 +17,8 @@ const readAccounts = () => {
 
 const stripSecret = (account) => {
   if (!account) return null;
-  const { password: _password, ...safeUser } = account;
+  const safeUser = { ...account };
+  delete safeUser.password;
   return safeUser;
 };
 
